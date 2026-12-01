@@ -104,7 +104,8 @@ def capture_from_clipboard() -> Image.Image | None:
             # Clipboard might contain a list of file paths
             file_path = content[0]
             if os.path.exists(file_path) and file_path.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp')):
-                return Image.open(file_path)
+                with Image.open(file_path) as im:
+                    return im.copy()
     except Exception as e:
         print(f"Clipboard grab error: {e}")
     return None
