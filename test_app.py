@@ -1,5 +1,8 @@
 import unittest
 import json
+import threading
+from unittest.mock import patch, MagicMock
+import requests
 from PIL import Image
 from config_manager import load_config, save_config, DEFAULT_CONFIG
 from quiz_solver import QuizSolver
@@ -73,6 +76,46 @@ class TestQuizLens(unittest.TestCase):
         self.assertEqual(parsed["type"], "MCQ")
         self.assertEqual(parsed["correct_answer"], "C) Mars")
 
+    def test_markdown_preamble_postamble_cleaning(self):
+        solver = QuizSolver(provider="ollama", api_key="")
+        sample_with_preamble = """Sure! Here is the analyzed quiz question:
+        ```json
+        {
+            "type": "MCQ",
+            "question_summary": "What is the speed of light?",
+            "correct_answer": "3 x 10^8 m/s",
+            "copy_text": "3 x 10^8 m/s",
+            "explanation": "Light travels at approximately 300,000 km/s in vacuum."
+        }
+        ```
+        Hope this explanation helps!"""
+        parsed = solver._parse_json_response(sample_with_preamble)
+        self.assertEqual(parsed["type"], "MCQ")
+        self.assertEqual(parsed["correct_answer"], "3 x 10^8 m/s")
+
+    def test_unfenced_embedded_json_parsing(self):
+        solver = QuizSolver(provider="ollama", api_key="")
+        sample_embedded = """The answer to the question is:
+        {"type": "TYPING", "question_summary": "2 + 2 = ?", "correct_answer": "4", "copy_text": "4", "explanation": "Basic addition."}
+        End of result."""
+        parsed = solver._parse_json_response(sample_embedded)
+        self.assertEqual(parsed["type"], "TYPING")
+        self.assertEqual(parsed["correct_answer"], "4")
+
+    def test_gemini_client_cleanup_on_provider_switch(self):
+        solver = QuizSolver(provider="gemini", api_key="dummy_key", model="gemini-3.5-flash-lite")
+        solver.gemini_client = object()  # simulate active client
+        # Switch away from Gemini
+        solver.update_credentials(provider="ollama", api_key="", model="llama3.2-vision")
+        self.assertIsNone(solver.gemini_client)
+
+    def test_image_mode_rgb_conversion(self):
+        img_gray = Image.new("L", (100, 100), color=128)
+        self.assertEqual(img_gray.mode, "L")
+        if img_gray.mode != "RGB":
+            img_converted = img_gray.convert("RGB")
+        self.assertEqual(img_converted.mode, "RGB")
+
     def test_solver_provider_switch(self):
         # Start with Ollama
         solver = QuizSolver(provider="ollama", api_key="bearer_123", model="llama3.2-vision", base_url="http://localhost:11434/v1")
@@ -129,6 +172,95 @@ class TestQuizLens(unittest.TestCase):
         self.assertEqual(len(history), 20)
         self.assertEqual(history[0]["id"], 5)
         self.assertEqual(history[-1]["id"], 24)
+
+    def test_config_new_feature_defaults(self):
+        self.assertIn("math_code_mode", DEFAULT_CONFIG)
+        self.assertIn("click_through", DEFAULT_CONFIG)
+        self.assertNotIn("show_confidence", DEFAULT_CONFIG)
+        self.assertEqual(DEFAULT_CONFIG["gemini_model"], "gemini-3.5-flash-lite")
+
+    def test_result_output_has_no_confidence_text(self):
+        solver = QuizSolver(provider="ollama", api_key="")
+        malformed = '{"type": "MCQ", "correct_answer": "B) 4", "explanation": "Unclosed'
+        parsed = solver._parse_json_response(malformed)
+        built = solver._build_success_result(parsed, malformed)
+        self.assertEqual(built["correct_answer"], "B) 4")
+        self.assertNotIn("confidence", built)
+
+    def test_math_code_formatting_and_indentation(self):
+        solver = QuizSolver(provider="ollama", api_key="", math_code_mode=True)
+        raw_math = r"Time complexity is O(\frac{n}{2} \times \sqrt{n}) where x^{2} \leq 100."
+        formatted = solver._format_math_code_text(raw_math)
+        self.assertIn("n/2", formatted)
+        self.assertIn("√(n)", formatted)
+        self.assertIn("x²", formatted)
+        self.assertIn("≤", formatted)
+        self.assertIn("×", formatted)
+
+        code_text = "def foo(x):\n    if x > 0:\n        return x"
+        self.assertEqual(solver._format_math_code_text(code_text), code_text)
+
+        mime_math, _ = solver._encode_image_b64(Image.new("RGB", (50, 50)))
+        self.assertEqual(mime_math, "image/png")
+
+        solver.math_code_mode = False
+        mime_std, _ = solver._encode_image_b64(Image.new("RGB", (50, 50)))
+        self.assertEqual(mime_std, "image/jpeg")
+
+    def test_solve_question_cancel_event(self):
+        solver = QuizSolver(provider="gemini", api_key="dummy")
+        ev = threading.Event()
+        ev.set()
+        res = solver.solve_question(Image.new("RGB", (40, 40)), cancel_event=ev)
+        self.assertFalse(res["success"])
+        self.assertTrue(res.get("cancelled"))
+
+    def test_network_url_normalization_and_ipv4_priority(self):
+        self.assertEqual(
+            QuizSolver._normalize_base_url("192.168.1.50:11434/v1/"),
+            "http://192.168.1.50:11434/v1"
+        )
+        self.assertEqual(
+            QuizSolver._normalize_base_url("https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"),
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        )
+        cands = QuizSolver._ollama_candidate_bases("http://localhost:11434/v1")
+        self.assertEqual(cands[0], "http://127.0.0.1:11434")
+        self.assertIn("http://localhost:11434", cands)
+        self.assertTrue(QuizSolver._is_loopback_url("http://127.0.0.1:11434"))
+        self.assertTrue(QuizSolver._is_loopback_url("http://localhost:11434"))
+        self.assertFalse(QuizSolver._is_loopback_url("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"))
+
+    def test_gemini_failover_error_detection(self):
+        self.assertTrue(QuizSolver._is_gemini_failover_error("504 DEADLINE_EXCEEDED"))
+        self.assertTrue(QuizSolver._is_gemini_failover_error("503 UNAVAILABLE"))
+        self.assertTrue(QuizSolver._is_gemini_failover_error("429 RESOURCE_EXHAUSTED"))
+        self.assertTrue(QuizSolver._is_gemini_failover_error("Request timed out"))
+        self.assertFalse(QuizSolver._is_gemini_failover_error("401 API_KEY_INVALID"))
+
+    def test_ollama_auth_error_and_empty_response_handling(self):
+        solver = QuizSolver(provider="ollama", api_key="bad_token", model="llava")
+        mock_401 = MagicMock(status_code=401, text="Unauthorized")
+        with patch.object(solver, "_ensure_ollama_running", return_value=True), \
+             patch.object(solver, "_post_with_cancel", return_value=mock_401):
+            res = solver._solve_ollama(Image.new("RGB", (40, 40)))
+        self.assertFalse(res["success"])
+        self.assertIn("401", res["error"])
+
+        mock_empty = MagicMock(status_code=200)
+        mock_empty.json.return_value = {"choices": [{"message": {"content": "   "}}]}
+        with patch.object(solver, "_ensure_ollama_running", return_value=True), \
+             patch.object(solver, "_post_with_cancel", return_value=mock_empty):
+            res_empty = solver._solve_ollama(Image.new("RGB", (40, 40)))
+        self.assertFalse(res_empty["success"])
+        self.assertIn("empty response", res_empty["error"].lower())
+
+    def test_qwen_network_timeout_handling(self):
+        solver = QuizSolver(provider="qwen", api_key="q_key", enable_fallback=False)
+        with patch.object(solver, "_post_with_cancel", side_effect=requests.exceptions.Timeout("read timed out")):
+            res = solver.solve_question(Image.new("RGB", (40, 40)))
+        self.assertFalse(res["success"])
+        self.assertIn("timed out", res["error"].lower())
 
 if __name__ == "__main__":
     unittest.main()

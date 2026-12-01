@@ -17,7 +17,7 @@ from PIL import Image
 
 from config_manager import load_config, save_config
 from quiz_solver import QuizSolver
-from screen_capture import capture_fullscreen, capture_region, capture_from_clipboard, SnipSelector
+from screen_capture import capture_fullscreen, capture_region, capture_from_clipboard, SnipSelector, make_window_invisible_to_capture
 
 # Attempt to import pynput for global hotkeys
 try:
@@ -35,8 +35,39 @@ WS_EX_APPWINDOW = 0x00040000
 # Color key for 100% ghost transparency on Windows
 CHROMA_KEY = "#000001"
 
+def _open_clipboard_with_retry(user32) -> bool:
+    """Open Windows clipboard with brief retry on lock contention."""
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def clear_windows_clipboard() -> bool:
+    """Wipe Windows system clipboard contents immediately."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if not _open_clipboard_with_retry(user32):
+            return False
+        try:
+            return bool(user32.EmptyClipboard())
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
 def set_windows_clipboard(text: str) -> bool:
     """Set Windows system clipboard directly via Win32 API for rock-solid reliability across all apps."""
+    if os.name != "nt":
+        return False
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -47,23 +78,13 @@ def set_windows_clipboard(text: str) -> bool:
         kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
-        user32.OpenClipboard.argtypes = [wintypes.HWND]
-        user32.OpenClipboard.restype = wintypes.BOOL
-        user32.EmptyClipboard.restype = wintypes.BOOL
         user32.SetClipboardData.restype = wintypes.HANDLE
         user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
-        user32.CloseClipboard.restype = wintypes.BOOL
 
         GMEM_MOVEABLE = 0x0002
         CF_UNICODETEXT = 13
 
-        opened = False
-        for _ in range(10):
-            if user32.OpenClipboard(None):
-                opened = True
-                break
-            time.sleep(0.01)
-        if not opened:
+        if not _open_clipboard_with_retry(user32):
             return False
 
         try:
@@ -101,12 +122,18 @@ class QuizOverlayApp:
             base_url=base_url,
             enable_fallback=enable_fallback,
             fallback_model=fallback_model,
-            fallback_base_url=fallback_base_url
+            fallback_base_url=fallback_base_url,
+            math_code_mode=self.config.get("math_code_mode", False)
         )
 
         # Asynchronously ensure local Ollama is active if configured or used as fallback
         if provider == "ollama" or enable_fallback:
-            threading.Thread(target=self.solver._ensure_ollama_running, daemon=True).start()
+            ollama_target = base_url if provider == "ollama" else fallback_base_url
+            threading.Thread(
+                target=self.solver._ensure_ollama_running,
+                args=(ollama_target,),
+                daemon=True
+            ).start()
 
         # 1. Root Tkinter window: toolwindow + withdrawn
         self.root = tk.Tk()
@@ -141,14 +168,31 @@ class QuizOverlayApp:
         self.is_click_through = self.config.get("click_through", False)
         self.is_visible = True
         self.is_solving = False
+        self.solve_generation = 0
+        self.active_cancel_event = None
+        self._active_snipper = None
+        self._active_settings = None
         self.last_answer = ""
         self.last_copy_text = ""
         self.last_explanation = ""
         self.last_full_text = ""
         self.history = []
         self.history_index = -1
-        self._drag_start_x = 0
-        self._drag_start_y = 0
+        self._win_hwnd = 0
+        self._drag_start_root_x = 0
+        self._drag_start_root_y = 0
+        self._drag_win_x = 0
+        self._drag_win_y = 0
+        self._pending_move_pos = None
+        self._move_timer_id = None
+        self._last_move_ts = 0.0
+        self._resize_start_x = 0
+        self._resize_start_y = 0
+        self._resize_start_w = 0
+        self._resize_start_h = 0
+        self._pending_resize_size = None
+        self._resize_timer_id = None
+        self._last_resize_ts = 0.0
 
         # Square Geometry (default 200x200)
         x = self.config.get("window_x", 120)
@@ -174,6 +218,8 @@ class QuizOverlayApp:
         self.win.lift()
         self.win.attributes("-topmost", self.config.get("always_on_top", True))
         self._hide_from_windows_taskbar()
+        if self.is_click_through:
+            self._apply_click_through_style(update_status=True)
 
         # Check for API key or provider on first run
         if not self.config.get("api_key") and self.config.get("provider") != "ollama":
@@ -192,6 +238,12 @@ class QuizOverlayApp:
         """
         try:
             user32 = ctypes.windll.user32
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
             GWL_EXSTYLE = -20
             GWLP_HWNDPARENT = -8
             WS_EX_TOOLWINDOW = 0x00000080
@@ -208,6 +260,7 @@ class QuizOverlayApp:
 
             root_hwnd = int(self.root.wm_frame(), 16) if hasattr(self.root, "wm_frame") else self.root.winfo_id()
             win_hwnd = int(self.win.wm_frame(), 16) if hasattr(self.win, "wm_frame") else self.win.winfo_id()
+            self._win_hwnd = win_hwnd or 0
 
             # Set WS_EX_TOOLWINDOW on hidden root window
             if root_hwnd:
@@ -227,11 +280,9 @@ class QuizOverlayApp:
                 user32.SetWindowLongW(win_hwnd, GWL_EXSTYLE, w_style)
                 user32.SetWindowPos(win_hwnd, 0, 0, 0, 0, 0, flags)
 
-                # Exclude overlay from screen recordings and screen shares (OBS, Zoom, Discord, Meet)
-                try:
-                    user32.SetWindowDisplayAffinity(win_hwnd, 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
-                except Exception:
-                    pass
+                # Exclude overlay from screen recordings and screen shares (OBS, Zoom, Discord, Meet, Teams)
+                make_window_invisible_to_capture(self.win)
+                make_window_invisible_to_capture(self.root)
         except Exception as e:
             print(f"Taskbar removal warning: {e}")
 
@@ -252,12 +303,52 @@ class QuizOverlayApp:
                 pass
             self.win.configure(bg=self.COLOR_BG)
             self.win.attributes("-alpha", alpha)
+        make_window_invisible_to_capture(self.win)
+
+    def _header_bg(self) -> str:
+        return CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
+
+    def _surface_bg(self) -> str:
+        return CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
+
+    def _create_icon_tile(self, parent, text: str, base_fg: str, font_spec: tuple, width: int, height: int, cursor: str, bg_fn):
+        """Create a fixed-size square/tile icon button with hover highlight."""
+        box = tk.Frame(parent, bg=bg_fn(), width=width, height=height)
+        box.pack_propagate(False)
+        box.pack(side="right")
+
+        lbl = tk.Label(
+            box, text=text, bg=bg_fn(), fg=base_fg,
+            font=font_spec, cursor=cursor, anchor="center"
+        )
+        lbl.pack(fill="both", expand=True)
+        lbl.bind("<Enter>", lambda e: (box.config(bg=self.COLOR_BTN_HOVER), lbl.config(bg=self.COLOR_BTN_HOVER, fg="#FFFFFF")))
+        lbl.bind("<Leave>", lambda e: (box.config(bg=bg_fn()), lbl.config(bg=bg_fn(), fg=base_fg)))
+        self._icon_tiles.append((box, lbl, bg_fn))
+        return lbl
+
+    def _apply_surface_colors(self):
+        """Synchronize all overlay surface and icon tile colors with ghost mode."""
+        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
+        header_color = self._header_bg()
+        surface_color = self._surface_bg()
+
+        self.container.config(bg=bg_color)
+        self.header_frame.config(bg=header_color)
+        self.lbl_status.config(bg=header_color)
+        self.txt_answer.config(bg=surface_color)
+        self.bottom_bar.config(bg=surface_color)
+        for box, lbl, bg_fn in getattr(self, "_icon_tiles", []):
+            tile_bg = bg_fn()
+            box.config(bg=tile_bg)
+            lbl.config(bg=tile_bg)
 
     def _build_ui(self):
-        """Construct the pure square answer HUD with zero clutter."""
+        """Construct the pure square answer HUD with crisp icon hit targets."""
+        self._icon_tiles = []
         bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
+        header_color = self._header_bg()
+        surface_color = self._surface_bg()
 
         # Outer Square Container with hairline border
         self.container = tk.Frame(
@@ -267,12 +358,46 @@ class QuizOverlayApp:
         )
         self.container.pack(fill="both", expand=True)
 
-        # Micro Header Strip (Height 18px)
-        self.header_frame = tk.Frame(self.container, bg=header_color, height=18)
+        # Header Strip (Height 28px for comfortable 28x28 square icon zones)
+        self.header_frame = tk.Frame(self.container, bg=header_color, height=28)
         self.header_frame.pack(fill="x", side="top")
         self.header_frame.pack_propagate(False)
 
-        # Provider tag / Status on left
+        # Action Icons packed on Right first so their 28x28 square zones never clip (small glyphs)
+        # ✕ Close
+        self.btn_close = self._create_icon_tile(
+            self.header_frame, "✕", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_close.bind("<Button-1>", lambda e: self.quit())
+
+        # ⚙ Settings (all preferences live here)
+        self.btn_settings = self._create_icon_tile(
+            self.header_frame, "⚙", self.COLOR_MUTED, ("Segoe UI", 8),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_settings.bind("<Button-1>", lambda e: self._open_settings())
+
+        # 📋 Quick Copy:
+        # Left-click: Always copy ENTIRE result (both paragraphs: Answer + Explanation)
+        # Right-click: Copy Answer only (1st paragraph)
+        # Middle-click: Copy Explanation only (2nd paragraph)
+        self.btn_copy = self._create_icon_tile(
+            self.header_frame, "📋", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_copy.bind("<Button-1>", lambda e: self._copy_entire_output_to_clipboard())
+        self.btn_copy.bind("<Button-2>", lambda e: self._copy_explanation_to_clipboard())
+        self.btn_copy.bind("<Button-3>", lambda e: self._copy_answer_to_clipboard())
+
+        # ✂ Quick Snip
+        self.btn_snip = self._create_icon_tile(
+            self.header_frame, "✂", self.COLOR_TEXT_DIM, ("Segoe UI", 8),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_snip.bind("<Button-1>", lambda e: self._start_snip())
+
+        # Provider tag / Status fills remaining left drag region
         provider_name = self.config.get("provider", "ollama").upper()
         self.lbl_status = tk.Label(
             self.header_frame,
@@ -280,55 +405,26 @@ class QuizOverlayApp:
             bg=header_color,
             fg=self.COLOR_MUTED,
             font=("Segoe UI", 7),
-            cursor="fleur"
+            cursor="fleur",
+            anchor="w"
         )
-        self.lbl_status.pack(side="left", padx=2)
+        self.lbl_status.pack(side="left", fill="both", expand=True, padx=(2, 2))
 
-        # Micro Action Icons (Right side)
-        # ✕ Close
-        self.btn_close = tk.Label(
-            self.header_frame, text="✕", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="hand2", padx=4
+        # Bottom bar packed BEFORE txt_answer so resize grip is never clipped off-screen
+        self.bottom_bar = tk.Frame(self.container, bg=surface_color, height=24)
+        self.bottom_bar.pack(fill="x", side="bottom")
+        self.bottom_bar.pack_propagate(False)
+
+        # Bottom Resize Grip (⤡) — small glyph inside 24x24 square corner target
+        self.grip = self._create_icon_tile(
+            self.bottom_bar, "⤡", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=24, height=24, cursor="size_nw_se", bg_fn=self._surface_bg
         )
-        self.btn_close.pack(side="right")
-        self.btn_close.bind("<Button-1>", lambda e: self.quit())
-        self.btn_close.bind("<Enter>", lambda e: self.btn_close.config(fg="#FFFFFF"))
-        self.btn_close.bind("<Leave>", lambda e: self.btn_close.config(fg=self.COLOR_MUTED))
+        self.grip.bind("<ButtonPress-1>", self._start_resize)
+        self.grip.bind("<B1-Motion>", self._on_resize)
+        self.grip.bind("<ButtonRelease-1>", self._end_resize)
 
-        # ⚙ Settings (all preferences live here)
-        self.btn_settings = tk.Label(
-            self.header_frame, text="⚙", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 8), cursor="hand2", padx=3
-        )
-        self.btn_settings.pack(side="right")
-        self.btn_settings.bind("<Button-1>", lambda e: self._open_settings())
-
-        # 📋 Quick Copy:
-        # Left-click: Always copy ENTIRE result (both paragraphs: Answer + Explanation)
-        # Right-click: Copy Answer only (1st paragraph)
-        # Middle-click: Copy Explanation only (2nd paragraph)
-        self.btn_copy = tk.Label(
-            self.header_frame, text="📋", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="hand2", padx=3
-        )
-        self.btn_copy.pack(side="right")
-        self.btn_copy.bind("<Button-1>", lambda e: self._copy_entire_output_to_clipboard())
-        self.btn_copy.bind("<Button-2>", lambda e: self._copy_explanation_to_clipboard())
-        self.btn_copy.bind("<Button-3>", lambda e: self._copy_answer_to_clipboard())
-        self.btn_copy.bind("<Enter>", lambda e: self.btn_copy.config(fg="#FFFFFF"))
-        self.btn_copy.bind("<Leave>", lambda e: self.btn_copy.config(fg=self.COLOR_MUTED))
-
-        # ✂ Quick Snip
-        self.btn_snip = tk.Label(
-            self.header_frame, text="✂", bg=header_color, fg=self.COLOR_TEXT_DIM,
-            font=("Segoe UI", 8), cursor="hand2", padx=3
-        )
-        self.btn_snip.pack(side="right")
-        self.btn_snip.bind("<Button-1>", lambda e: self._start_snip())
-        self.btn_snip.bind("<Enter>", lambda e: self.btn_snip.config(fg="#FFFFFF"))
-        self.btn_snip.bind("<Leave>", lambda e: self.btn_snip.config(fg=self.COLOR_TEXT_DIM))
-
-        # PURE ANSWER AREA (Fills the entire rest of the square, fully selectable)
+        # PURE ANSWER AREA (Fills the remaining middle cavity, fully selectable)
         current_font_size = self.config.get("font_size", 8)
         self.txt_answer = tk.Text(
             self.container,
@@ -339,6 +435,7 @@ class QuizOverlayApp:
             selectbackground="#2563EB",
             selectforeground="#FFFFFF",
             font=("Consolas", current_font_size, "bold"),
+            tabs=("24p",),
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -367,8 +464,8 @@ class QuizOverlayApp:
             if event.state & 8 or event.state & 0x20000 or event.keysym.startswith("Alt"):
                 return None
 
-            # 3. Allow navigation keys and Escape
-            if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next', 'Escape', 'Tab'):
+            # 3. Allow navigation keys, Escape, and Pause/Break panic keys
+            if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next', 'Escape', 'Tab', 'Pause', 'Cancel', 'Break'):
                 return None
 
             # 4. Block typing of letters, numbers, spaces, BackSpace, Delete, Return
@@ -379,27 +476,13 @@ class QuizOverlayApp:
         self.txt_answer.bind("<<Clear>>", lambda e: "break")
         self.txt_answer.bind("<<Cut>>", lambda e: (self._copy_selection_or_full(), "break")[1])
 
-        # Micro bottom bar with resize grip (Height 12px)
-        self.bottom_bar = tk.Frame(self.container, bg=surface_color, height=12)
-        self.bottom_bar.pack(fill="x", side="bottom")
-        self.bottom_bar.pack_propagate(False)
-
-        # Bottom Resize Grip (⤡)
-        self.grip = tk.Label(
-            self.bottom_bar, text="⤡",
-            bg=surface_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="size_nw_se"
-        )
-        self.grip.pack(side="right", padx=1)
-        self.grip.bind("<ButtonPress-1>", self._start_resize)
-        self.grip.bind("<B1-Motion>", self._on_resize)
-
     def _bind_events(self):
         """Bind dragging, shortcuts, and context menu."""
         # Drag on header and grip
         for widget in (self.header_frame, self.lbl_status):
             widget.bind("<ButtonPress-1>", self._start_move)
             widget.bind("<B1-Motion>", self._on_move)
+            widget.bind("<ButtonRelease-1>", self._end_move)
 
         # Context menu on right click anywhere
         self.context_menu = tk.Menu(self.win, tearoff=0, bg=self.COLOR_SURFACE, fg=self.COLOR_TEXT)
@@ -411,7 +494,7 @@ class QuizOverlayApp:
         self.context_menu.add_command(label="📄 Copy Explanation Only (2nd Paragraph) (Ctrl+2)", command=self._copy_explanation_to_clipboard)
         self.context_menu.add_command(label="✂ Copy Selection (if highlighted)", command=self._copy_selection_or_full)
         self.context_menu.add_separator()
-        self.context_menu.add_command(label="🖥 Solve Fullscreen", command=self._solve_fullscreen)
+        self.context_menu.add_command(label="🖥 Solve Fullscreen (Alt+F)", command=self._solve_fullscreen)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="◀ Previous Answer (Ctrl+←)", command=self._history_prev)
         self.context_menu.add_command(label="▶ Next Answer (Ctrl+→)", command=self._history_next)
@@ -419,12 +502,14 @@ class QuizOverlayApp:
         self.context_menu.add_command(label="🗚 Increase Font (Ctrl++)", command=lambda: self._adjust_font_size(+1))
         self.context_menu.add_command(label="🗛 Decrease Font (Ctrl+-)", command=lambda: self._adjust_font_size(-1))
         self.context_menu.add_command(label="🖱 Toggle Click-Through (Ctrl+T)", command=self._toggle_click_through)
+        self.context_menu.add_command(label="∑ Toggle Math & Code Mode (Ctrl+M)", command=self._toggle_math_code_mode)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="👻 Toggle Ghost Mode (Ctrl+G)", command=self._toggle_ghost_mode)
         self.context_menu.add_command(label="➕ More Transparent (Ctrl+[)", command=lambda: self._adjust_opacity(-0.04))
         self.context_menu.add_command(label="➖ Less Transparent (Ctrl+])", command=lambda: self._adjust_opacity(+0.04))
         self.context_menu.add_separator()
         self.context_menu.add_command(label="⚙ Settings (Ollama/Qwen/Gemini)", command=self._open_settings)
+        self.context_menu.add_command(label="🚨 Panic Wipe & Hide (Ctrl+Shift+H / Pause)", command=self._panic_wipe)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="✕ Close Overlay (Esc)", command=self.quit)
 
@@ -457,6 +542,10 @@ class QuizOverlayApp:
             "<Control-E>": _wrap(self._copy_explanation_to_clipboard),
             "<Alt-s>": _wrap(self._start_snip),
             "<Alt-S>": _wrap(self._start_snip),
+            "<Alt-f>": _wrap(self._solve_fullscreen),
+            "<Alt-F>": _wrap(self._solve_fullscreen),
+            "<Control-f>": _wrap(self._solve_fullscreen),
+            "<Control-F>": _wrap(self._solve_fullscreen),
             "<Escape>": _wrap(self.quit),
             "<Control-bracketleft>": _wrap(lambda: self._adjust_opacity(-0.04)),
             "<Control-bracketright>": _wrap(lambda: self._adjust_opacity(+0.04)),
@@ -466,12 +555,21 @@ class QuizOverlayApp:
             "<Control-Right>": _wrap(self._history_next),
             "<Control-plus>": _wrap(lambda: self._adjust_font_size(+1)),
             "<Control-equal>": _wrap(lambda: self._adjust_font_size(+1)),
+            "<Control-KP_Add>": _wrap(lambda: self._adjust_font_size(+1)),
             "<Control-minus>": _wrap(lambda: self._adjust_font_size(-1)),
             "<Control-underscore>": _wrap(lambda: self._adjust_font_size(-1)),
+            "<Control-KP_Subtract>": _wrap(lambda: self._adjust_font_size(-1)),
             "<Control-0>": _wrap(self._reset_font_size),
             "<Control-Key-0>": _wrap(self._reset_font_size),
             "<Control-t>": _wrap(self._toggle_click_through),
             "<Control-T>": _wrap(self._toggle_click_through),
+            "<Control-m>": _wrap(self._toggle_math_code_mode),
+            "<Control-M>": _wrap(self._toggle_math_code_mode),
+            "<Control-Shift-h>": _wrap(self._panic_wipe),
+            "<Control-Shift-H>": _wrap(self._panic_wipe),
+            "<Pause>": _wrap(self._panic_wipe),
+            "<Cancel>": _wrap(self._panic_wipe),
+            "<Control-Break>": _wrap(self._panic_wipe),
             "<Control-comma>": _wrap(self._open_settings),
             "<Control-p>": _wrap(self._open_settings),
             "<Control-P>": _wrap(self._open_settings),
@@ -491,9 +589,7 @@ class QuizOverlayApp:
         self.config["opacity"] = new_val
         self._apply_transparency()
         save_config(self.config)
-        self.lbl_status.config(text=f" ⠇{int(new_val * 100)}%")
-        p_name = self.config.get("provider", "ollama").upper()
-        self.root.after(1200, lambda: self.lbl_status.config(text=f" ⠇{p_name}"))
+        self._flash_status(f" ⠇{int(new_val * 100)}%")
 
     def _on_ctrl_wheel(self, event):
         delta = 0.04 if event.delta > 0 else -0.04
@@ -505,31 +601,21 @@ class QuizOverlayApp:
         self.config["glass_mode"] = self.is_ghost_mode
         save_config(self.config)
         self._apply_transparency()
-
-        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
-
-        self.container.config(bg=bg_color)
-        self.header_frame.config(bg=header_color)
-        self.lbl_status.config(bg=header_color)
-        self.btn_close.config(bg=header_color)
-        self.btn_settings.config(bg=header_color)
-        self.btn_copy.config(bg=header_color)
-        self.btn_snip.config(bg=header_color)
-        self.txt_answer.config(bg=surface_color)
-        self.bottom_bar.config(bg=surface_color)
-        self.grip.config(bg=surface_color)
+        self._apply_surface_colors()
         status_txt = "Ghost ON" if self.is_ghost_mode else "Ghost OFF"
-        self.lbl_status.config(text=f" ⠇{status_txt}")
+        self._flash_status(f" ⠇{status_txt}")
+
+    def _default_status_text(self) -> str:
+        """Return baseline status indicator reflecting click-through or active provider."""
+        if self.is_click_through:
+            return " ⠇Pass-Thru"
         p_name = self.config.get("provider", "ollama").upper()
-        self.root.after(1200, lambda: self.lbl_status.config(text=f" ⠇{p_name}"))
+        return f" ⠇{p_name}"
 
     def _flash_status(self, text: str, duration_ms: int = 1200):
-        """Briefly display status feedback and revert to provider name."""
+        """Briefly display status feedback and revert to baseline status."""
         self.lbl_status.config(text=text)
-        p_name = self.config.get("provider", "ollama").upper()
-        self.root.after(duration_ms, lambda: self.lbl_status.config(text=f" ⠇{p_name}"))
+        self.root.after(duration_ms, lambda: self.lbl_status.config(text=self._default_status_text()))
 
     def _adjust_font_size(self, delta: int):
         """Dynamically adjust text font size on the fly."""
@@ -548,11 +634,10 @@ class QuizOverlayApp:
         self.txt_answer.config(font=("Consolas", 8, "bold"))
         self._flash_status(" ⠇Font 8pt")
 
-    def _toggle_click_through(self):
-        """Toggle Win32 WS_EX_TRANSPARENT so mouse clicks pass through to background."""
-        self.is_click_through = not self.is_click_through
-        self.config["click_through"] = self.is_click_through
-        save_config(self.config)
+    def _apply_click_through_style(self, update_status: bool = True):
+        """Apply current self.is_click_through flag to Win32 WS_EX_TRANSPARENT window style."""
+        if os.name != "nt":
+            return
         try:
             user32 = ctypes.windll.user32
             win_hwnd = int(self.win.wm_frame(), 16) if hasattr(self.win, "wm_frame") else self.win.winfo_id()
@@ -560,16 +645,84 @@ class QuizOverlayApp:
             WS_EX_TRANSPARENT = 0x00000020
             if self.is_click_through:
                 style |= WS_EX_TRANSPARENT
-                self.lbl_status.config(text=" ⠇Pass-Thru")
             else:
                 style &= ~WS_EX_TRANSPARENT
-                p_name = self.config.get("provider", "ollama").upper()
-                self.lbl_status.config(text=f" ⠇{p_name}")
             user32.SetWindowLongW(win_hwnd, -20, style)
             flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # SWP_FRAMECHANGED
             user32.SetWindowPos(win_hwnd, 0, 0, 0, 0, 0, flags)
+            if update_status:
+                self.lbl_status.config(text=self._default_status_text())
         except Exception as e:
             print(f"Click-through warning: {e}")
+
+    def _toggle_click_through(self):
+        """Toggle Win32 WS_EX_TRANSPARENT so mouse clicks pass through to background."""
+        self.is_click_through = not self.is_click_through
+        self.config["click_through"] = self.is_click_through
+        save_config(self.config)
+        self._apply_click_through_style(update_status=True)
+
+    def _toggle_math_code_mode(self):
+        """Toggle Math & Code Rendering Mode for technical exams."""
+        new_mode = not bool(self.config.get("math_code_mode", False))
+        self.config["math_code_mode"] = new_mode
+        self.solver.math_code_mode = new_mode
+        save_config(self.config)
+        self._flash_status(" ⠇Math/Code ON" if new_mode else " ⠇Math/Code OFF")
+
+    def _panic_wipe(self):
+        """Emergency Panic / Boss Key: hide HUD, cancel active requests, clear state & clipboard."""
+        self.solve_generation += 1
+        self.is_solving = False
+        if self.active_cancel_event:
+            self.active_cancel_event.set()
+            self.active_cancel_event = None
+        self.solver.cancel_active_requests()
+
+        # Close any open snipping overlay or settings window
+        if self._active_snipper is not None:
+            try:
+                if self._active_snipper.root.winfo_exists():
+                    self._active_snipper.root.destroy()
+            except Exception:
+                pass
+            self._active_snipper = None
+
+        if self._active_settings is not None:
+            try:
+                if self._active_settings.win.winfo_exists():
+                    self._active_settings.win.destroy()
+            except Exception:
+                pass
+            self._active_settings = None
+
+        # Instantly hide overlay
+        try:
+            self.win.withdraw()
+            self.is_visible = False
+        except Exception:
+            pass
+
+        # Clear answer cache, history buffer, and UI text
+        self.last_answer = ""
+        self.last_copy_text = ""
+        self.last_explanation = ""
+        self.last_full_text = ""
+        self.history.clear()
+        self.history_index = -1
+
+        p_name = self.config.get("provider", "ollama").upper()
+        self.lbl_status.config(text=self._default_status_text())
+        self.txt_answer.delete("1.0", "end")
+        self.txt_answer.insert("1.0", f"[{p_name} Ready]\nPress Alt+S to snip\nor click ✂")
+
+        # Wipe Windows system clipboard directly; fall back to Tk clipboard clear if needed
+        if not clear_windows_clipboard():
+            try:
+                self.win.clipboard_clear()
+                self.win.update()
+            except Exception:
+                pass
 
     def _history_prev(self):
         """Step back to previous solved question in the history stack."""
@@ -593,8 +746,8 @@ class QuizOverlayApp:
         self.history_index += 1
         self._display_history_entry(self.history[self.history_index])
 
-    def _display_history_entry(self, entry: dict):
-        """Render an answer history entry and auto-copy its text."""
+    def _render_result(self, entry: dict, status_label: str):
+        """Format and render a solved or historical result into the HUD."""
         q_type = entry.get("type", "MCQ")
         correct_ans = entry.get("correct_answer", "")
         copy_txt = entry.get("copy_text", correct_ans)
@@ -604,25 +757,28 @@ class QuizOverlayApp:
         self.last_copy_text = copy_txt
         self.last_explanation = explanation
 
-        display_lines = [f"[{q_type}] {correct_ans}"]
+        display_lines = [f"[{q_type}] {correct_ans}".strip()]
         if explanation:
             display_lines.append(f"\n{explanation}")
 
-        full_output = "\n".join(display_lines).strip()
-        self.last_full_text = full_output
+        output_text = "\n".join(display_lines)
+        self.last_full_text = output_text.strip()
 
         self.txt_answer.delete("1.0", "end")
-        self.txt_answer.insert("1.0", "\n".join(display_lines))
+        self.txt_answer.insert("1.0", output_text)
+        self.lbl_status.config(text=status_label)
 
+        if self.config.get("auto_copy", True):
+            self._copy_to_system_clipboard(self.last_full_text)
+            self.btn_copy.config(text="✓")
+            self.root.after(1600, lambda: self.btn_copy.config(text="📋"))
+
+    def _display_history_entry(self, entry: dict):
+        """Render an answer history entry and auto-copy its text."""
         idx_str = f"[{self.history_index + 1}/{len(self.history)}]"
         if entry.get("fallback"):
             idx_str += " (Fallback)"
-        self.lbl_status.config(text=f" ⠇{idx_str}")
-
-        if self.config.get("auto_copy", True):
-            self._copy_to_system_clipboard(full_output)
-            self.btn_copy.config(text="✓")
-            self.root.after(1200, lambda: self.btn_copy.config(text="📋"))
+        self._render_result(entry, status_label=f" ⠇{idx_str}")
 
     def _show_context_menu(self, event):
         self.context_menu.tk_popup(event.x_root, event.y_root)
@@ -659,6 +815,12 @@ class QuizOverlayApp:
             def hotkey_clickthru():
                 self.root.after(0, self._toggle_click_through)
 
+            def hotkey_math_code():
+                self.root.after(0, self._toggle_math_code_mode)
+
+            def hotkey_panic():
+                self.root.after(0, self._panic_wipe)
+
             def hotkey_ghost():
                 self.root.after(0, self._toggle_ghost_mode)
 
@@ -677,16 +839,23 @@ class QuizOverlayApp:
             def hotkey_settings():
                 self.root.after(0, self._open_settings)
 
+            def hotkey_fullscreen():
+                self.root.after(0, self._solve_fullscreen)
+
             hotkeys = {
                 '<ctrl>+<alt>+s': hotkey_snip,
+                '<ctrl>+<alt>+f': hotkey_fullscreen,
                 '<ctrl>+<alt>+c': hotkey_copy,
                 '<ctrl>+<alt>+a': hotkey_copy_all,
                 '<ctrl>+<alt>+e': hotkey_copy_expl,
                 '<ctrl>+<alt>+v': hotkey_clip,
                 '<ctrl>+<alt>+h': hotkey_toggle_vis,
+                '<ctrl>+<shift>+h': hotkey_panic,
+                '<pause>': hotkey_panic,
                 '<ctrl>+<alt>+<left>': hotkey_prev,
                 '<ctrl>+<alt>+<right>': hotkey_next,
                 '<ctrl>+<alt>+t': hotkey_clickthru,
+                '<ctrl>+<alt>+m': hotkey_math_code,
                 '<ctrl>+<alt>+g': hotkey_ghost,
                 '<ctrl>+<alt>+[': hotkey_opacity_down,
                 '<ctrl>+<alt>+]': hotkey_opacity_up,
@@ -701,44 +870,126 @@ class QuizOverlayApp:
             print(f"Warning: Global hotkey listener: {e}")
 
     # --- Drag & Square Resize ---
-    def _start_move(self, event):
-        self._drag_start_x = event.x
-        self._drag_start_y = event.y
+    def _cancel_timer(self, attr: str):
+        """Cancel and clear a scheduled Tkinter timer attribute if pending."""
+        timer_id = getattr(self, attr, None)
+        if timer_id is not None:
+            try:
+                self.root.after_cancel(timer_id)
+            except Exception:
+                pass
+            setattr(self, attr, None)
 
-    def _on_move(self, event):
-        deltax = event.x - self._drag_start_x
-        deltay = event.y - self._drag_start_y
-        x = self.win.winfo_x() + deltax
-        y = self.win.winfo_y() + deltay
+    def _schedule_coalesced(self, timer_attr: str, last_ts_attr: str, interval_ms: int, flush_fn):
+        """Run flush_fn immediately if interval elapsed, otherwise coalesce onto one timer."""
+        if (time.perf_counter() - getattr(self, last_ts_attr)) >= (interval_ms / 1000.0):
+            self._cancel_timer(timer_attr)
+            flush_fn()
+        elif getattr(self, timer_attr) is None:
+            setattr(self, timer_attr, self.root.after(interval_ms, flush_fn))
+
+    def _move_window_fast(self, x: int, y: int):
+        """Move window cleanly via Win32 SetWindowPos (falls back to Tk geometry off-Windows)."""
+        if os.name == "nt" and self._win_hwnd:
+            try:
+                SWP_NOSIZE = 0x0001
+                SWP_NOZORDER = 0x0004
+                SWP_NOACTIVATE = 0x0010
+                ctypes.windll.user32.SetWindowPos(
+                    self._win_hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                )
+                return
+            except Exception:
+                pass
         self.win.geometry(f"+{x}+{y}")
+
+    def _start_move(self, event):
+        self._cancel_timer("_move_timer_id")
+        if os.name == "nt":
+            try:
+                frame_hex = self.win.wm_frame() if hasattr(self.win, "wm_frame") else ""
+                if frame_hex:
+                    self._win_hwnd = int(frame_hex, 16)
+            except Exception:
+                pass
+        self._drag_start_root_x = event.x_root
+        self._drag_start_root_y = event.y_root
+        self._drag_win_x = self.win.winfo_x()
+        self._drag_win_y = self.win.winfo_y()
+        self._pending_move_pos = None
+        self._last_move_ts = 0.0
+
+    def _flush_move(self):
+        self._move_timer_id = None
+        pos = self._pending_move_pos
+        if pos is None:
+            return
+        self._pending_move_pos = None
+        x, y = pos
+        self._last_move_ts = time.perf_counter()
+        self._move_window_fast(x, y)
         self.config["window_x"] = x
         self.config["window_y"] = y
+
+    def _on_move(self, event):
+        x = self._drag_win_x + (event.x_root - self._drag_start_root_x)
+        y = self._drag_win_y + (event.y_root - self._drag_start_root_y)
+        self._pending_move_pos = (x, y)
+        self._schedule_coalesced("_move_timer_id", "_last_move_ts", 8, self._flush_move)
+
+    def _end_move(self, event=None):
+        self._cancel_timer("_move_timer_id")
+        if self._pending_move_pos is not None:
+            self._flush_move()
         save_config(self.config)
 
     def _start_resize(self, event):
+        self._cancel_timer("_resize_timer_id")
         self._resize_start_x = event.x_root
         self._resize_start_y = event.y_root
         self._resize_start_w = self.win.winfo_width()
         self._resize_start_h = self.win.winfo_height()
+        self._pending_resize_size = None
+        self._last_resize_ts = 0.0
+
+    def _flush_resize(self):
+        self._resize_timer_id = None
+        new_size = self._pending_resize_size
+        if new_size is None:
+            return
+        self._pending_resize_size = None
+        self._last_resize_ts = time.perf_counter()
+        self.win.geometry(f"{new_size}x{new_size}")
+        self.config["window_width"] = new_size
+        self.config["window_height"] = new_size
 
     def _on_resize(self, event):
         dx = event.x_root - self._resize_start_x
         dy = event.y_root - self._resize_start_y
         new_size = max(140, max(self._resize_start_w + dx, self._resize_start_h + dy))
-        self.win.geometry(f"{new_size}x{new_size}")
-        self.config["window_width"] = new_size
-        self.config["window_height"] = new_size
+        self._pending_resize_size = new_size
+        self._schedule_coalesced("_resize_timer_id", "_last_resize_ts", 12, self._flush_resize)
+
+    def _end_resize(self, event=None):
+        self._cancel_timer("_resize_timer_id")
+        if self._pending_resize_size is not None:
+            self._flush_resize()
         save_config(self.config)
+
+    def _restore_overlay(self):
+        """Show and raise the overlay while preserving topmost, taskbar, and screen-share exclusion."""
+        self.win.deiconify()
+        self.win.lift()
+        self.win.attributes("-topmost", self.config.get("always_on_top", True))
+        self._hide_from_windows_taskbar()
+        self.is_visible = True
 
     def _toggle_visibility(self):
         if self.is_visible:
             self.win.withdraw()
             self.is_visible = False
         else:
-            self.win.deiconify()
-            self.win.lift()
-            self.win.attributes("-topmost", True)
-            self.is_visible = True
+            self._restore_overlay()
 
     # --- Screen Capture ---
     def _start_snip(self):
@@ -746,37 +997,39 @@ class QuizOverlayApp:
             self.lbl_status.config(text=" ⠇Busy...")
             self.root.after(800, lambda: self.lbl_status.config(text=" ⠇Thinking..."))
             return
+        gen_at_start = self.solve_generation
         self.win.withdraw()
-        self.root.after(150, lambda: SnipSelector(self._on_snip_done))
+        def _launch_snip():
+            if gen_at_start != self.solve_generation:
+                return
+            self._active_snipper = SnipSelector(self._on_snip_done)
+        self.root.after(150, _launch_snip)
 
     def _on_snip_done(self, pil_image):
-        self.win.deiconify()
-        self.win.lift()
-        self.win.attributes("-topmost", True)
-        self._hide_from_windows_taskbar()
+        self._active_snipper = None
+        self._restore_overlay()
 
         if pil_image:
             self.lbl_status.config(text=" ⠇Thinking...")
             self._process_image_async(pil_image)
         else:
             self.is_solving = False
-            p_name = self.config.get("provider", "ollama").upper()
-            self.lbl_status.config(text=f" ⠇{p_name}")
+            self.lbl_status.config(text=self._default_status_text())
 
     def _solve_fullscreen(self):
         if self.is_solving:
             self.lbl_status.config(text=" ⠇Busy...")
             self.root.after(800, lambda: self.lbl_status.config(text=" ⠇Thinking..."))
             return
+        gen_at_start = self.solve_generation
         self.win.withdraw()
-        self.root.after(150, self._do_fullscreen_capture)
+        self.root.after(150, lambda: self._do_fullscreen_capture(gen_at_start))
 
-    def _do_fullscreen_capture(self):
+    def _do_fullscreen_capture(self, gen_at_start=None):
+        if gen_at_start is not None and gen_at_start != self.solve_generation:
+            return
         img = capture_fullscreen()
-        self.win.deiconify()
-        self.win.lift()
-        self.win.attributes("-topmost", True)
-        self._hide_from_windows_taskbar()
+        self._restore_overlay()
         if img:
             self.lbl_status.config(text=" ⠇Thinking...")
             self._process_image_async(img)
@@ -800,36 +1053,39 @@ class QuizOverlayApp:
     # --- Async Solver Execution ---
     def _process_image_async(self, pil_image: Image.Image):
         self.is_solving = True
+        self.solve_generation += 1
+        gen_id = self.solve_generation
+        cancel_event = threading.Event()
+        self.active_cancel_event = cancel_event
+
         def worker():
             try:
-                result = self.solver.solve_question(pil_image)
+                result = self.solver.solve_question(pil_image, cancel_event=cancel_event)
             except Exception as e:
                 result = {"success": False, "error": str(e)}
-            self.root.after(0, lambda: self._on_solve_complete(result))
+            self.root.after(0, lambda: self._on_solve_complete(result, gen_id))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_solve_complete(self, result: dict):
+    def _on_solve_complete(self, result: dict, gen_id: int | None = None):
+        if gen_id is not None and gen_id != self.solve_generation:
+            return
+        if result.get("cancelled"):
+            self.is_solving = False
+            return
+
         self.is_solving = False
+        self.active_cancel_event = None
         if not result.get("success", False):
             self._show_error(result.get("error", "Error"))
             return
 
         q_type = result.get("type", "MCQ")
-        correct_ans = result.get("correct_answer", "")
-        copy_txt = result.get("copy_text", correct_ans)
-        explanation = result.get("explanation", "")
-
-        self.last_answer = correct_ans
-        self.last_copy_text = copy_txt
-        self.last_explanation = explanation
-
-        # Add to Answer History stack (up to 20 items)
         history_entry = {
             "type": q_type,
-            "correct_answer": correct_ans,
-            "copy_text": copy_txt,
-            "explanation": explanation,
+            "correct_answer": result.get("correct_answer", ""),
+            "copy_text": result.get("copy_text", result.get("correct_answer", "")),
+            "explanation": result.get("explanation", ""),
             "fallback": result.get("fallback", False)
         }
         self.history.append(history_entry)
@@ -837,30 +1093,14 @@ class QuizOverlayApp:
             self.history.pop(0)
         self.history_index = len(self.history) - 1
 
-        # Update status tag with indicator
         if result.get("fallback"):
-            self.lbl_status.config(text=" ⠇Ollama (Fallback)")
+            status_label = " ⠇Ollama (Fallback)"
         elif len(self.history) > 1:
-            self.lbl_status.config(text=f" ⠇[{self.history_index + 1}/{len(self.history)}]")
+            status_label = f" ⠇[{self.history_index + 1}/{len(self.history)}]"
         else:
-            self.lbl_status.config(text=f" ⠇[{q_type}]")
+            status_label = f" ⠇[{q_type}]"
 
-        # Format pure answer output
-        display_lines = [f"[{q_type}] {correct_ans}"]
-        if explanation:
-            display_lines.append(f"\n{explanation}")
-
-        output_text = "\n".join(display_lines)
-        self.last_full_text = output_text.strip()
-
-        self.txt_answer.delete("1.0", "end")
-        self.txt_answer.insert("1.0", output_text)
-
-        # Auto-copy if enabled: automatically copy the entire result (both paragraphs) right after finding the answer!
-        if self.config.get("auto_copy", True):
-            self._copy_to_system_clipboard(self.last_full_text)
-            self.btn_copy.config(text="✓")
-            self.root.after(1600, lambda: self.btn_copy.config(text="📋"))
+        self._render_result(history_entry, status_label=status_label)
 
     def _get_selected_text(self) -> str:
         """Return text currently selected/highlighted in txt_answer, or empty string."""
@@ -929,9 +1169,10 @@ class QuizOverlayApp:
             self._flash_status(" ⠇Empty")
 
     def _copy_to_system_clipboard(self, text: str):
-        # 1. Primary: Direct Win32 OS-level clipboard assignment (instant, universal across all Windows applications)
-        set_windows_clipboard(text)
-        # 2. Secondary: Tkinter clipboard assignment for internal consistency
+        # 1. Primary: Direct Win32 OS-level clipboard assignment (instant, universal, no Tk OLE lock)
+        if set_windows_clipboard(text):
+            return
+        # 2. Fallback: Tkinter clipboard assignment (non-Windows or Win32 failure)
         try:
             self.win.clipboard_clear()
             self.win.clipboard_append(text)
@@ -941,6 +1182,7 @@ class QuizOverlayApp:
 
     def _show_error(self, message: str):
         self.is_solving = False
+        self.last_full_text = message
         self.lbl_status.config(text=" ⠇Error")
         self.txt_answer.delete("1.0", "end")
         self.txt_answer.insert("1.0", message)
@@ -956,9 +1198,17 @@ class QuizOverlayApp:
             self._open_settings()
 
     def _open_settings(self):
-        SettingsDialog(self.win, self.config, self._on_settings_saved)
+        if self._active_settings is not None:
+            try:
+                if self._active_settings.win.winfo_exists():
+                    self._active_settings.win.lift()
+                    return
+            except Exception:
+                pass
+        self._active_settings = SettingsDialog(self.win, self.config, self._on_settings_saved)
 
     def _on_settings_saved(self, new_config: dict):
+        self._active_settings = None
         self.config = new_config
         save_config(self.config)
         self.is_ghost_mode = self.config.get("glass_mode", False)
@@ -977,7 +1227,8 @@ class QuizOverlayApp:
             base_url=base_url,
             enable_fallback=enable_fallback,
             fallback_model=fallback_model,
-            fallback_base_url=fallback_base_url
+            fallback_base_url=fallback_base_url,
+            math_code_mode=self.config.get("math_code_mode", False)
         )
         self.win.attributes("-topmost", self.config.get("always_on_top", True))
         self._apply_transparency()
@@ -986,25 +1237,11 @@ class QuizOverlayApp:
         new_size = self.config.get("font_size", 8)
         self.txt_answer.config(font=("Consolas", new_size, "bold"))
 
-        # Update provider indicator
-        p_name = prov.upper()
-        self.lbl_status.config(text=f" ⠇{p_name}")
+        # Update provider/mode indicator
+        self.lbl_status.config(text=self._default_status_text())
 
         # Re-apply theme colors if ghost mode toggled
-        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
-
-        self.container.config(bg=bg_color)
-        self.header_frame.config(bg=header_color)
-        self.lbl_status.config(bg=header_color)
-        self.btn_close.config(bg=header_color)
-        self.btn_settings.config(bg=header_color)
-        self.btn_copy.config(bg=header_color)
-        self.btn_snip.config(bg=header_color)
-        self.txt_answer.config(bg=surface_color)
-        self.bottom_bar.config(bg=surface_color)
-        self.grip.config(bg=surface_color)
+        self._apply_surface_colors()
 
     def quit(self):
         try:
@@ -1012,9 +1249,12 @@ class QuizOverlayApp:
                 self.hotkey_listener.stop()
         except Exception:
             pass
-        self.config["window_x"] = self.win.winfo_x()
-        self.config["window_y"] = self.win.winfo_y()
-        save_config(self.config)
+        cur_x = self.win.winfo_x()
+        cur_y = self.win.winfo_y()
+        if cur_x > -1000 and cur_y > -1000:
+            self.config["window_x"] = cur_x
+            self.config["window_y"] = cur_y
+            save_config(self.config)
         try:
             self.win.destroy()
         except Exception:
@@ -1038,10 +1278,11 @@ class SettingsDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title("QuizLens Settings")
-        self.win.geometry("400x540")
+        self.win.geometry("400x575")
         self.win.configure(bg="#18181B")
         self.win.resizable(False, False)
         self.win.attributes("-topmost", True)
+        make_window_invisible_to_capture(self.win)
         self.win.grab_set()
 
         # Title
@@ -1199,7 +1440,7 @@ class SettingsDialog:
         self.lbl_font.pack(side="right")
 
         self.scale_font = tk.Scale(
-            font_frame, from_=6, to=14, orient="horizontal",
+            font_frame, from_=6, to=24, orient="horizontal",
             variable=self.font_var, showvalue=False,
             bg="#18181B", highlightthickness=0, troughcolor="#27272A",
             activebackground="#A1A1AA", sliderrelief="flat",
@@ -1236,6 +1477,14 @@ class SettingsDialog:
         tk.Checkbutton(
             self.win, text="Auto-fallback to local Ollama on cloud error",
             variable=self.var_fallback, bg="#18181B", fg="#FAFAFA",
+            selectcolor="#101012", activebackground="#18181B",
+            font=("Segoe UI", 8)
+        ).pack(anchor="w", padx=16, pady=1)
+
+        self.var_math_code = tk.BooleanVar(value=self.config.get("math_code_mode", False))
+        tk.Checkbutton(
+            self.win, text="Math & Code Mode (Unicode math + code indent)",
+            variable=self.var_math_code, bg="#18181B", fg="#FAFAFA",
             selectcolor="#101012", activebackground="#18181B",
             font=("Segoe UI", 8)
         ).pack(anchor="w", padx=16, pady=1)
@@ -1333,7 +1582,7 @@ class SettingsDialog:
         key = self.entry_key.get().strip()
         prov = self.provider_var.get()
         model = self.entry_model.get().strip()
-        base_url = self.entry_url.get().strip()
+        base_url = self.entry_url.get().strip() if prov != "gemini" else ""
 
         self.lbl_test_result.config(text="Testing...", fg="#A1A1AA")
         self.btn_test.config(state="disabled")
@@ -1342,12 +1591,21 @@ class SettingsDialog:
             solver = QuizSolver(provider=prov, api_key=key, model=model, base_url=base_url)
             ok, msg = solver.test_connection()
             def update_ui():
-                self.btn_test.config(state="normal")
-                if ok:
-                    self.lbl_test_result.config(text="✓ Connected!", fg="#E0E0E0")
-                else:
-                    self.lbl_test_result.config(text=f"✕ {msg[:25]}", fg="#EF4444")
-            self.win.after(0, update_ui)
+                try:
+                    if not self.win.winfo_exists():
+                        return
+                    self.btn_test.config(state="normal")
+                    if ok:
+                        self.lbl_test_result.config(text="✓ Connected!", fg="#E0E0E0")
+                    else:
+                        self.lbl_test_result.config(text=f"✕ {msg[:25]}", fg="#EF4444")
+                except Exception:
+                    pass
+            try:
+                if self.win.winfo_exists():
+                    self.win.after(0, update_ui)
+            except Exception:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1379,6 +1637,7 @@ class SettingsDialog:
         self.config["auto_copy"] = self.var_autocopy.get()
         self.config["always_on_top"] = self.var_topmost.get()
         self.config["auto_fallback_ollama"] = self.var_fallback.get()
+        self.config["math_code_mode"] = self.var_math_code.get()
         self.on_save(self.config)
         self.win.destroy()
 

@@ -14,7 +14,7 @@ DEFAULT_CONFIG = {
     "qwen_base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     "qwen_model": "qwen-vl-max",
     "gemini_api_key": "",
-    "gemini_model": "gemini-3.8-flash",
+    "gemini_model": "gemini-3.5-flash-lite",
     "model": "llama3.2-vision",
     "opacity": 0.18,
     "font_size": 8,
@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     "hide_from_taskbar": True,
     "auto_fallback_ollama": True,
     "click_through": False,
+    "math_code_mode": False,
     "window_x": 100,
     "window_y": 100,
     "window_width": 200,
@@ -66,7 +67,7 @@ def load_config() -> dict:
         if not config.get("api_key"):
             config["api_key"] = config.get("gemini_api_key", "")
         if not config.get("model"):
-            config["model"] = config.get("gemini_model", "gemini-3.8-flash")
+            config["model"] = config.get("gemini_model", "gemini-3.5-flash-lite")
 
     return config
 
