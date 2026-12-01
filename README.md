@@ -28,34 +28,38 @@
 | Seamless Desktop Integration | Ultra-Faint Floating HUD |
 |:---:|:---:|
 | ![Desktop View](assets/ghost_transparency_desktop.jpg) | ![Close-up View](assets/ghost_transparency_closeup.jpg) |
-| *Blends natively into your desktop wallpaper with zero OS chrome, zero borders, and no taskbar presence.* | *Faint, discrete text floats directly on screen (adjustable down to 3% opacity with `Ctrl + MouseWheel`).* |
+| *Blends natively into your desktop wallpaper with zero OS chrome, zero borders, and no taskbar presence.* | *Faint, discrete text floats directly on screen (adjustable down to 3% opacity in Settings or 5% with `Ctrl + MouseWheel`).* |
 
 ---
 
 ## ⚡ Key Features
 
-- **🔲 Minimalist 200×200 Square HUD**:
-  Floating compact box that occupies under 5% of your screen estate, keeping 95% of its area reserved for the answer.
+- **🔲 Minimalist 200×200 Square HUD & Ergonomic Hit Targets**:
+  Floating compact box occupying under 5% of your screen estate, with smooth Win32 dragging (`SetWindowPos`), small `7–8pt` glyphs inside generous `28×28` square header buttons (`24×24` resize grip), and release-only config writes.
 - **👁️ Taskbar & Alt+Tab Invisible (True Stealth)**:
-  Uses Win32 owner hierarchy (`GWLP_HWNDPARENT = -8`) and `WS_EX_TOOLWINDOW` to completely omit the application from the Windows Taskbar and Alt+Tab switcher.
+  Uses Win32 owner hierarchy (`GWLP_HWNDPARENT = -8`) and `WS_EX_TOOLWINDOW` to omit all windows from the Windows Taskbar and Alt+Tab switcher.
 - **🛡️ Screen Capture Invisibility (`WDA_EXCLUDEFROMCAPTURE`)**:
-  Leverages Windows native display affinity (`0x00000011`) so the HUD is **completely invisible to screen recorders, screen shares, and screenshot audits** (OBS, Discord, Zoom, Microsoft Teams, Google Meet, and browser tab captures).
+  Applies 64-bit Win32 display affinity (`0x00000011`) across the main overlay, `SnipSelector` drag-selection screen, and Settings dialog so all windows stay **completely invisible to screen recorders, screen shares, and screenshot tools** (OBS, Discord, Zoom, Microsoft Teams, Google Meet, and browser captures).
+- **🚨 Emergency Panic / Boss Key (`Ctrl+Shift+H` / `Pause`)**:
+  Instantly hides the overlay and any active snip/settings modals, aborts in-flight AI requests (`cancel_event` + HTTP session close), clears answer history/state, and wipes the Windows system clipboard.
 - **🧠 MCQ vs. Typing Auto-Differentiation**:
-  Automatically analyzes whether a question has multiple-choice options (`A, B, C, D`, radio buttons, checkboxes) or is a free-response / definition question requiring an input string.
-- **📋 Auto-Copy & 1-Click Clipboard**:
-  Answers are instantly placed on your Windows system clipboard the moment they are solved. Clicking anywhere on the answer re-copies it.
-- **👻 Ghost Mode & Deep Opacity (Down to 3%)**:
-  Base transparency is adjustable on the fly from **3% to 85%** using `Ctrl + MouseWheel` or `Ctrl + [ / ]`, with an optional Ghost Mode (`Ctrl + G`) that renders the background completely 100% invisible.
+  Automatically determines whether a captured question has multiple-choice options (`A, B, C, D`, radio buttons, checkboxes) or requires a concise typed answer/definition.
+- **∑ Math & Code Rendering Mode (`Ctrl+M`)**:
+  Toggleable technical-exam mode that formats math using clean Unicode/plain-text notation (`O(n log n)`, `x²`, `√(n)`, `≤`, `→`), preserves multi-line code indentation, boosts image capture resolution (`1600px`), and uses lossless PNG encoding for sharp code punctuation.
+- **📋 Direct Win32 Clipboard & Granular Copying**:
+  Automatically writes solved answers directly to the Windows clipboard (`CF_UNICODETEXT`). Supports copying the full result (Left-click `📋` / `Ctrl+Shift+C`), Answer only (Right-click `📋` / `Ctrl+1`), Explanation only (Middle-click `📋` / `Ctrl+2` / `Ctrl+E`), or custom highlighted text (`Ctrl+C`).
+- **👻 Ghost Mode & Deep Opacity (3%–95%)**:
+  Adjust transparency live between **5% and 95%** via `Ctrl + MouseWheel` or `Ctrl + [ / ]` (down to **3%** in Settings), with Ghost Mode (`Ctrl + G`) for a 100% transparent chroma-keyed background.
 - **📜 20-Question Answer History Stack**:
-  Never lose a previously solved question. Use `Ctrl + ←` and `Ctrl + →` to effortlessly cycle backwards and forwards through recent questions, with instant auto-clipboard copying.
-- **🔍 Dynamic On-the-Fly Font Scaling**:
-  Resize text font size directly in the HUD using `Ctrl + +`, `Ctrl + -`, and `Ctrl + 0` without needing to open the Settings modal.
+  Use `Ctrl + ←` and `Ctrl + →` (or `Ctrl+Alt+←/→` globally) to step back and forth through the last 20 solved questions with automatic clipboard sync.
+- **🔍 Dynamic On-the-Fly Font Scaling (`6–24pt`)**:
+  Resize answer text directly inside the HUD using `Ctrl + +` (or `Ctrl + Numpad+`), `Ctrl + -` (`Ctrl + Numpad-`), and `Ctrl + 0`, matching the Settings slider range.
 - **🖱️ Click-Through Mode (`WS_EX_TRANSPARENT`)**:
-  Press `Ctrl + T` (or `Ctrl + Alt + T`) to let mouse clicks pass completely through the overlay directly into the buttons or checkboxes underneath.
-- **🔄 Cloud-to-Local Resilient Fallback**:
-  If Gemini or Qwen API fails due to rate limits or network issues, QuizLens automatically falls back to offline local Ollama (`llava`) so you're never stuck without an answer.
+  Press `Ctrl + T` (or `Ctrl + Alt + T`) to let mouse clicks pass straight through the overlay to underlying buttons or checkboxes; persisted across restarts.
+- **🔄 Resilient Cloud-to-Local & Model Failover**:
+  Automatically fails over overloaded/timed-out Gemini models (`503`, `504`, `429`, `404`) to `gemini-3.5-flash-lite` with fast IPv4-first (`127.0.0.1`) fallback to offline local Ollama (`llava`).
 - **🔌 Tri-Engine Multi-LLM Architecture**:
-  Seamlessly switch between **Ollama (100% offline local)**, **Google Gemini (cloud speed)**, and **Alibaba Qwen (frontier reasoning)** with one click in the Settings modal (`⚙`).
+  Switch seamlessly between **Ollama (100% offline local)**, **Google Gemini (cloud speed)**, and **Alibaba Qwen (DashScope)** via the Settings modal (`⚙`).
 
 ---
 
@@ -64,8 +68,8 @@
 > [!IMPORTANT]
 > **Answer Accuracy Depends on Your Chosen Model**:
 > The factual correctness, reasoning depth, and question comprehension depend directly on the backend engine selected:
-> - **Frontier Cloud Models (`Gemini 3.8 Flash`, `Qwen-VL-Max`)**: **Highest accuracy**. Recommended for college/university exams, complex code, multi-step math, and nuanced definitions.
-> - **Local 7B Models (`LLaVA`)**: **Good for offline use**. Strong on definitions, terminology, and standard multiple-choice questions, but runs at CPU speeds on laptops (~45–60s).
+> - **Frontier Cloud Models (`Gemini 3.5 Flash-Lite`, `Gemini 3.8 Flash`, `Qwen-VL-Max`)**: **Highest accuracy**. Recommended for college/university exams, complex code, multi-step math, and nuanced definitions.
+> - **Local 7B Models (`LLaVA`, `Qwen2.5-VL 7B`)**: **Good for offline use**. Strong on definitions, terminology, and standard multiple-choice questions, running at CPU speeds on laptops (~45–60s).
 > - **Compact Models (`Moondream`)**: **Basic captioning only**. Too lightweight for academic problem-solving; prone to echoing questions.
 
 All models below were tested directly on a real Windows workstation:
@@ -75,8 +79,9 @@ All models below were tested directly on a real Windows workstation:
 
 | Model | Provider | Status | Benchmark & Analysis |
 |---|---|---|---|
-| **`gemini-3.8-flash`** | **Google Gemini (Cloud)** | **⚡ Recommended (Speed)** | **Sub-second latency (~0.8s)**. World-class accuracy on university assessments, zero CPU or battery impact, perfect JSON adherence. |
-| **`llava:latest` (4.7 GB)** | **Ollama (Local)** | **✅ Recommended (Local)** | **Highest accuracy for local offline use.** Correctly distinguishes MCQ vs. Typing, follows strict JSON schemas, and outputs clean answers. Execution on CPU takes ~45–60s per question. |
+| **`gemini-3.5-flash-lite`** | **Google Gemini (Cloud)** | **⚡ Default & Failover** | **Fast, reliable cloud default.** Low latency, strong JSON adherence, and acts as the automatic failover target when higher-demand tiers return `503`/`504`/`429`. |
+| **`gemini-3.8-flash`** / **`gemini-3.5-flash`** | **Google Gemini (Cloud)** | **✅ Supported** | High accuracy on complex assessments; automatically fails over to `gemini-3.5-flash-lite` or local Ollama if capacity-constrained. |
+| **`llava:latest` (4.7 GB)** | **Ollama (Local)** | **✅ Recommended (Local)** | **Highest accuracy for local offline use.** Correctly distinguishes MCQ vs. Typing, follows strict JSON schemas, and serves as the default offline fallback (`~45–60s` on laptop CPU). |
 | **`qwen-vl-max`** | **Alibaba Qwen (Cloud)** | **✅ Supported** | Excellent OCR accuracy on complex diagrams, code snippets, and mathematical formulas via DashScope API. |
 | **`moondream:latest` (1.7 GB)** | **Ollama (Local)** | **⚠️ Limited** | Fast on CPU (~3s), but restricted to basic image captioning. Fails at structured exam logic and often re-echoes the question. |
 | **`llama3.2-vision` (7.8 GB)** | **Ollama (Local)** | **❌ Incompatible (CPU)** | Fails with `unknown model architecture: 'mllama'`. Ollama's Windows CPU runner currently lacks CPU kernel support for the `mllama` vision architecture. |
@@ -102,6 +107,11 @@ pip install -r requirements.txt
 
 *(Optional: For local offline inference, install [Ollama](https://ollama.com) via `winget install Ollama.Ollama` and pull LLaVA via `ollama run llava`).*
 
+### 4. Run Tests
+```powershell
+python -m unittest test_app.py -v
+```
+
 ---
 
 ## 🚀 Usage & Shortcuts
@@ -115,45 +125,52 @@ pip install -r requirements.txt
 
 ### Keyboard & Mouse Shortcuts
 
-| Shortcut | Action | Description |
-|---|---|---|
-| **`Alt+S`** or `Ctrl+Alt+S` | **Snip Region** | Freezes screen to drag a rectangle over any question. |
-| **`Ctrl+V`** or `Ctrl+Alt+V` | **Clipboard Solve** | Solves image directly from clipboard (e.g. after pressing `Win+Shift+S`). |
-| **`Alt+F`** or `Ctrl+Alt+F` | **Fullscreen Solve** | Instantly captures entire multi-monitor screen and solves question. |
-| **`Ctrl + MouseWheel`** | **Live Opacity** | Scroll up/down to smoothly adjust HUD transparency between 3% and 90%. |
-| **`Ctrl + [` / `Ctrl + ]`** | **Fine Opacity Step** | Step transparency up or down by 4% increments. |
-| **`Ctrl + G`** | **Toggle Ghost Mode** | Toggles 100% invisible chroma-keyed background (text floats naked on screen). |
-| **`Ctrl + ←` / `Ctrl + →`** | **History Navigation** | Step backwards/forwards through recently solved question history stack. |
-| **`Ctrl + +` / `Ctrl + -`** | **Font Resizing** | Dynamically scale answer text larger or smaller on the fly. |
-| **`Ctrl + 0`** | **Reset Font Size** | Reset answer text size to standard default 8pt. |
-| **`Ctrl + T`** or `Ctrl+Alt+T` | **Click-Through Mode** | Toggle pass-through mode so mouse clicks pass through the HUD to underlying windows. |
-| **`Click on Answer`** | **One-Click Copy** | Copies the cleanest answer string back to clipboard. |
-| **`Ctrl+Alt+H`** | **Boss-Key Toggle** | Instantly hides or shows the overlay window. |
-| **`Right-Click`** | **Context Menu** | Opens quick menu for Settings, Snip, Copy, Opacity, or Exit. |
-| **`Esc`** or **`✕`** | **Close HUD** | Safely saves window coordinates and closes. |
+| Local Shortcut (HUD Focused) | Global Hotkey (Anywhere) | Action | Description |
+|---|---|---|---|
+| **`Alt+S`** / Click **`✂`** | `Ctrl+Alt+S` | **Snip Region** | Drag a capture rectangle over any question (invisible to screen shares). |
+| **`Alt+F`** / **`Ctrl+F`** | `Ctrl+Alt+F` | **Fullscreen Solve** | Captures the full virtual multi-monitor screen and solves immediately. |
+| **`Ctrl+V`** | `Ctrl+Alt+V` | **Clipboard Solve** | Solves an image directly from the clipboard (e.g., after `Win+Shift+S`). |
+| **`Ctrl+C`** | `Ctrl+Alt+C` | **Copy Selection / All** | Copies highlighted text if selected; otherwise copies the entire output. |
+| **`Ctrl+Shift+C`** / Left-Click **`📋`** | `Ctrl+Alt+A` | **Copy Entire Output** | Unconditionally copies both paragraphs (Answer + Explanation). |
+| **`Ctrl+1`** / Right-Click **`📋`** | — | **Copy Answer Only** | Copies only the clean answer string (`copy_text`). |
+| **`Ctrl+2`** / **`Ctrl+E`** / Middle-Click **`📋`** | `Ctrl+Alt+E` | **Copy Explanation Only** | Copies only the verification/explanation paragraph. |
+| **`Ctrl+←`** / **`Ctrl+→`** | `Ctrl+Alt+←` / `Ctrl+Alt+→` | **History Navigation** | Step backwards/forwards through the 20-question history stack. |
+| **`Ctrl+M`** | `Ctrl+Alt+M` | **Math & Code Mode** | Toggle Unicode math formatting, code indentation preservation, and PNG capture. |
+| **`Ctrl+T`** | `Ctrl+Alt+T` | **Click-Through Mode** | Toggle Win32 `WS_EX_TRANSPARENT` pass-through clicks. |
+| **`Ctrl+G`** | `Ctrl+Alt+G` | **Ghost Mode** | Toggle 100% invisible chroma-keyed HUD background. |
+| **`Ctrl + MouseWheel`** / **`Ctrl+[`** / **`Ctrl+]`** | `Ctrl+Alt+[` / `Ctrl+Alt+]` | **Live Opacity** | Adjust overlay opacity between `5%` and `95%` (down to `3%` in Settings). |
+| **`Ctrl++`** / **`Ctrl+-`** / Numpad **`+`/`-`** | `Ctrl+Alt+=` / `Ctrl+Alt+-` | **Font Scaling** | Scale answer text size (`6–24pt`); press **`Ctrl+0`** to reset to `8pt`. |
+| **`Ctrl+,`** / **`Ctrl+P`** / Click **`⚙`** | `Ctrl+Alt+P` | **Open Settings** | Configure AI provider, model, API keys, transparency, and modes. |
+| — | `Ctrl+Alt+H` | **Show / Hide HUD** | Toggle overlay visibility while preserving history and state. |
+| **`Ctrl+Shift+H`** / **`Pause`** | `Ctrl+Shift+H` / **`Pause`** | **Emergency Panic Wipe** | Immediately hides HUD, cancels active requests, clears state, and empties Windows clipboard. |
+| **`Right-Click`** | — | **Context Menu** | Opens quick menu for all capture, copy, mode, history, and exit actions. |
+| **`Esc`** / Click **`✕`** | — | **Close HUD** | Stops hotkeys, saves valid coordinates, and exits cleanly. |
 
 ---
 
 ## ⚙️ Configuration (`config.json`)
 
-Settings can be changed visually through the **⚙ (Gear)** dialog, or edited manually in `config.json`:
+Settings can be changed visually through the **⚙ (Gear)** dialog, or edited manually in `config.json` (see also [`config.example.json`](config.example.json)):
 
 ```json
 {
   "provider": "ollama",
   "api_key": "",
   "ollama_base_url": "http://localhost:11434/v1",
-  "ollama_model": "llava",
+  "ollama_model": "llama3.2-vision",
   "qwen_base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   "qwen_model": "qwen-vl-max",
-  "gemini_model": "gemini-3.8-flash",
-  "model": "llava",
+  "gemini_model": "gemini-3.5-flash-lite",
+  "model": "llama3.2-vision",
   "opacity": 0.18,
   "font_size": 8,
   "auto_copy": true,
   "always_on_top": true,
   "glass_mode": false,
   "hide_from_taskbar": true,
+  "auto_fallback_ollama": true,
+  "click_through": false,
+  "math_code_mode": false,
   "window_width": 200,
   "window_height": 200
 }
@@ -174,11 +191,13 @@ For deep technical insights into how QuizLens achieves true Windows stealth, eli
 
 - [x] **Multi-Monitor Virtual Screen Bounds**: Win32 virtual desktop geometry translation across multi-display setups.
 - [x] **True Taskbar Omission**: Win32 parent-ownership hierarchy and `SWP_FRAMECHANGED` shell flushing.
-- [x] **Screen Capture Invisibility**: Integrated `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+).
+- [x] **Screen Capture Invisibility**: Integrated 64-bit `WDA_EXCLUDEFROMCAPTURE` across overlay, Settings, and `SnipSelector`.
 - [x] **Click-Through Mode (`WS_EX_TRANSPARENT`)**: Pass mouse clicks directly through the overlay to underlying buttons.
 - [x] **Answer History Stack (`Ctrl+←` / `Ctrl+→`)**: Cycle through the last 20 solved questions and answers.
-- [x] **Automatic Cloud-to-Local Fallback**: Automatically failover from Gemini/Qwen to local Ollama on network or rate limit errors.
-- [x] **Dynamic Font Scaling (`Ctrl++` / `Ctrl+-` / `Ctrl+0`)**: On-the-fly text font resizing without opening settings.
+- [x] **Automatic Cloud-to-Local & Gemini Failover**: Fast failover (`gemini-3.5-flash-lite` + IPv4-first local Ollama) on rate limits, timeouts, or 5xx errors.
+- [x] **Dynamic Font Scaling (`Ctrl++` / `Ctrl+-` / `Ctrl+0`)**: On-the-fly text font resizing (`6–24pt`).
+- [x] **Emergency Panic Wipe Key (`Ctrl+Shift+H` / `Pause`)**: Instant stealth hide, request cancellation, and Windows clipboard wipe.
+- [x] **Math & Code Rendering Mode (`Ctrl+M`)**: Unicode math notation, preserved code indentation, and lossless PNG capture.
 - [ ] **Local Fast OCR Pipeline**: Extract question text with local OCR before language-only models to cut solve latency.
 
 ---
