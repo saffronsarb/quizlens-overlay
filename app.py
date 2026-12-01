@@ -175,7 +175,6 @@ class QuizOverlayApp:
         self.last_answer = ""
         self.last_copy_text = ""
         self.last_explanation = ""
-        self.last_confidence = None
         self.last_full_text = ""
         self.history = []
         self.history_index = -1
@@ -306,11 +305,50 @@ class QuizOverlayApp:
             self.win.attributes("-alpha", alpha)
         make_window_invisible_to_capture(self.win)
 
-    def _build_ui(self):
-        """Construct the pure square answer HUD with zero clutter."""
+    def _header_bg(self) -> str:
+        return CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
+
+    def _surface_bg(self) -> str:
+        return CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
+
+    def _create_icon_tile(self, parent, text: str, base_fg: str, font_spec: tuple, width: int, height: int, cursor: str, bg_fn):
+        """Create a fixed-size square/tile icon button with hover highlight."""
+        box = tk.Frame(parent, bg=bg_fn(), width=width, height=height)
+        box.pack_propagate(False)
+        box.pack(side="right")
+
+        lbl = tk.Label(
+            box, text=text, bg=bg_fn(), fg=base_fg,
+            font=font_spec, cursor=cursor, anchor="center"
+        )
+        lbl.pack(fill="both", expand=True)
+        lbl.bind("<Enter>", lambda e: (box.config(bg=self.COLOR_BTN_HOVER), lbl.config(bg=self.COLOR_BTN_HOVER, fg="#FFFFFF")))
+        lbl.bind("<Leave>", lambda e: (box.config(bg=bg_fn()), lbl.config(bg=bg_fn(), fg=base_fg)))
+        self._icon_tiles.append((box, lbl, bg_fn))
+        return lbl
+
+    def _apply_surface_colors(self):
+        """Synchronize all overlay surface and icon tile colors with ghost mode."""
         bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
+        header_color = self._header_bg()
+        surface_color = self._surface_bg()
+
+        self.container.config(bg=bg_color)
+        self.header_frame.config(bg=header_color)
+        self.lbl_status.config(bg=header_color)
+        self.txt_answer.config(bg=surface_color)
+        self.bottom_bar.config(bg=surface_color)
+        for box, lbl, bg_fn in getattr(self, "_icon_tiles", []):
+            tile_bg = bg_fn()
+            box.config(bg=tile_bg)
+            lbl.config(bg=tile_bg)
+
+    def _build_ui(self):
+        """Construct the pure square answer HUD with crisp icon hit targets."""
+        self._icon_tiles = []
+        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
+        header_color = self._header_bg()
+        surface_color = self._surface_bg()
 
         # Outer Square Container with hairline border
         self.container = tk.Frame(
@@ -320,12 +358,46 @@ class QuizOverlayApp:
         )
         self.container.pack(fill="both", expand=True)
 
-        # Micro Header Strip (Height 18px)
-        self.header_frame = tk.Frame(self.container, bg=header_color, height=18)
+        # Header Strip (Height 28px for comfortable 28x28 square icon zones)
+        self.header_frame = tk.Frame(self.container, bg=header_color, height=28)
         self.header_frame.pack(fill="x", side="top")
         self.header_frame.pack_propagate(False)
 
-        # Provider tag / Status on left
+        # Action Icons packed on Right first so their 28x28 square zones never clip (small glyphs)
+        # ✕ Close
+        self.btn_close = self._create_icon_tile(
+            self.header_frame, "✕", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_close.bind("<Button-1>", lambda e: self.quit())
+
+        # ⚙ Settings (all preferences live here)
+        self.btn_settings = self._create_icon_tile(
+            self.header_frame, "⚙", self.COLOR_MUTED, ("Segoe UI", 8),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_settings.bind("<Button-1>", lambda e: self._open_settings())
+
+        # 📋 Quick Copy:
+        # Left-click: Always copy ENTIRE result (both paragraphs: Answer + Explanation)
+        # Right-click: Copy Answer only (1st paragraph)
+        # Middle-click: Copy Explanation only (2nd paragraph)
+        self.btn_copy = self._create_icon_tile(
+            self.header_frame, "📋", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_copy.bind("<Button-1>", lambda e: self._copy_entire_output_to_clipboard())
+        self.btn_copy.bind("<Button-2>", lambda e: self._copy_explanation_to_clipboard())
+        self.btn_copy.bind("<Button-3>", lambda e: self._copy_answer_to_clipboard())
+
+        # ✂ Quick Snip
+        self.btn_snip = self._create_icon_tile(
+            self.header_frame, "✂", self.COLOR_TEXT_DIM, ("Segoe UI", 8),
+            width=28, height=28, cursor="hand2", bg_fn=self._header_bg
+        )
+        self.btn_snip.bind("<Button-1>", lambda e: self._start_snip())
+
+        # Provider tag / Status fills remaining left drag region
         provider_name = self.config.get("provider", "ollama").upper()
         self.lbl_status = tk.Label(
             self.header_frame,
@@ -333,55 +405,26 @@ class QuizOverlayApp:
             bg=header_color,
             fg=self.COLOR_MUTED,
             font=("Segoe UI", 7),
-            cursor="fleur"
+            cursor="fleur",
+            anchor="w"
         )
-        self.lbl_status.pack(side="left", padx=2)
+        self.lbl_status.pack(side="left", fill="both", expand=True, padx=(2, 2))
 
-        # Micro Action Icons (Right side)
-        # ✕ Close
-        self.btn_close = tk.Label(
-            self.header_frame, text="✕", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="hand2", padx=4
+        # Bottom bar packed BEFORE txt_answer so resize grip is never clipped off-screen
+        self.bottom_bar = tk.Frame(self.container, bg=surface_color, height=24)
+        self.bottom_bar.pack(fill="x", side="bottom")
+        self.bottom_bar.pack_propagate(False)
+
+        # Bottom Resize Grip (⤡) — small glyph inside 24x24 square corner target
+        self.grip = self._create_icon_tile(
+            self.bottom_bar, "⤡", self.COLOR_MUTED, ("Segoe UI", 7),
+            width=24, height=24, cursor="size_nw_se", bg_fn=self._surface_bg
         )
-        self.btn_close.pack(side="right")
-        self.btn_close.bind("<Button-1>", lambda e: self.quit())
-        self.btn_close.bind("<Enter>", lambda e: self.btn_close.config(fg="#FFFFFF"))
-        self.btn_close.bind("<Leave>", lambda e: self.btn_close.config(fg=self.COLOR_MUTED))
+        self.grip.bind("<ButtonPress-1>", self._start_resize)
+        self.grip.bind("<B1-Motion>", self._on_resize)
+        self.grip.bind("<ButtonRelease-1>", self._end_resize)
 
-        # ⚙ Settings (all preferences live here)
-        self.btn_settings = tk.Label(
-            self.header_frame, text="⚙", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 8), cursor="hand2", padx=3
-        )
-        self.btn_settings.pack(side="right")
-        self.btn_settings.bind("<Button-1>", lambda e: self._open_settings())
-
-        # 📋 Quick Copy:
-        # Left-click: Always copy ENTIRE result (both paragraphs: Answer + Explanation)
-        # Right-click: Copy Answer only (1st paragraph)
-        # Middle-click: Copy Explanation only (2nd paragraph)
-        self.btn_copy = tk.Label(
-            self.header_frame, text="📋", bg=header_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="hand2", padx=3
-        )
-        self.btn_copy.pack(side="right")
-        self.btn_copy.bind("<Button-1>", lambda e: self._copy_entire_output_to_clipboard())
-        self.btn_copy.bind("<Button-2>", lambda e: self._copy_explanation_to_clipboard())
-        self.btn_copy.bind("<Button-3>", lambda e: self._copy_answer_to_clipboard())
-        self.btn_copy.bind("<Enter>", lambda e: self.btn_copy.config(fg="#FFFFFF"))
-        self.btn_copy.bind("<Leave>", lambda e: self.btn_copy.config(fg=self.COLOR_MUTED))
-
-        # ✂ Quick Snip
-        self.btn_snip = tk.Label(
-            self.header_frame, text="✂", bg=header_color, fg=self.COLOR_TEXT_DIM,
-            font=("Segoe UI", 8), cursor="hand2", padx=3
-        )
-        self.btn_snip.pack(side="right")
-        self.btn_snip.bind("<Button-1>", lambda e: self._start_snip())
-        self.btn_snip.bind("<Enter>", lambda e: self.btn_snip.config(fg="#FFFFFF"))
-        self.btn_snip.bind("<Leave>", lambda e: self.btn_snip.config(fg=self.COLOR_TEXT_DIM))
-
-        # PURE ANSWER AREA (Fills the entire rest of the square, fully selectable)
+        # PURE ANSWER AREA (Fills the remaining middle cavity, fully selectable)
         current_font_size = self.config.get("font_size", 8)
         self.txt_answer = tk.Text(
             self.container,
@@ -400,7 +443,6 @@ class QuizOverlayApp:
             pady=4,
             cursor="xterm"
         )
-        self.txt_answer.tag_configure("low_conf_warn", foreground="#FBBF24")
         self.txt_answer.pack(fill="both", expand=True)
         self.txt_answer.insert("1.0", f"[{provider_name} Ready]\nPress Alt+S to snip\nor click ✂")
 
@@ -433,22 +475,6 @@ class QuizOverlayApp:
         self.txt_answer.bind("<<Paste>>", lambda e: "break")
         self.txt_answer.bind("<<Clear>>", lambda e: "break")
         self.txt_answer.bind("<<Cut>>", lambda e: (self._copy_selection_or_full(), "break")[1])
-
-        # Micro bottom bar with resize grip (Height 12px)
-        self.bottom_bar = tk.Frame(self.container, bg=surface_color, height=12)
-        self.bottom_bar.pack(fill="x", side="bottom")
-        self.bottom_bar.pack_propagate(False)
-
-        # Bottom Resize Grip (⤡)
-        self.grip = tk.Label(
-            self.bottom_bar, text="⤡",
-            bg=surface_color, fg=self.COLOR_MUTED,
-            font=("Segoe UI", 7), cursor="size_nw_se"
-        )
-        self.grip.pack(side="right", padx=1)
-        self.grip.bind("<ButtonPress-1>", self._start_resize)
-        self.grip.bind("<B1-Motion>", self._on_resize)
-        self.grip.bind("<ButtonRelease-1>", self._end_resize)
 
     def _bind_events(self):
         """Bind dragging, shortcuts, and context menu."""
@@ -575,21 +601,7 @@ class QuizOverlayApp:
         self.config["glass_mode"] = self.is_ghost_mode
         save_config(self.config)
         self._apply_transparency()
-
-        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
-
-        self.container.config(bg=bg_color)
-        self.header_frame.config(bg=header_color)
-        self.lbl_status.config(bg=header_color)
-        self.btn_close.config(bg=header_color)
-        self.btn_settings.config(bg=header_color)
-        self.btn_copy.config(bg=header_color)
-        self.btn_snip.config(bg=header_color)
-        self.txt_answer.config(bg=surface_color)
-        self.bottom_bar.config(bg=surface_color)
-        self.grip.config(bg=surface_color)
+        self._apply_surface_colors()
         status_txt = "Ghost ON" if self.is_ghost_mode else "Ghost OFF"
         self._flash_status(f" ⠇{status_txt}")
 
@@ -695,7 +707,6 @@ class QuizOverlayApp:
         self.last_answer = ""
         self.last_copy_text = ""
         self.last_explanation = ""
-        self.last_confidence = None
         self.last_full_text = ""
         self.history.clear()
         self.history_index = -1
@@ -741,19 +752,12 @@ class QuizOverlayApp:
         correct_ans = entry.get("correct_answer", "")
         copy_txt = entry.get("copy_text", correct_ans)
         explanation = entry.get("explanation", "")
-        confidence = entry.get("confidence")
 
         self.last_answer = correct_ans
         self.last_copy_text = copy_txt
         self.last_explanation = explanation
-        self.last_confidence = confidence
 
-        show_conf = self.config.get("show_confidence", True)
-        low_thresh = int(self.config.get("low_confidence_threshold", 75))
-        conf_badge = f" ({confidence}% Confidence)" if (show_conf and confidence is not None) else ""
-        is_low_conf = show_conf and confidence is not None and confidence < low_thresh
-
-        display_lines = [f"[{q_type}]{conf_badge} {correct_ans}".strip()]
+        display_lines = [f"[{q_type}] {correct_ans}".strip()]
         if explanation:
             display_lines.append(f"\n{explanation}")
 
@@ -762,11 +766,7 @@ class QuizOverlayApp:
 
         self.txt_answer.delete("1.0", "end")
         self.txt_answer.insert("1.0", output_text)
-        if is_low_conf:
-            self.txt_answer.insert("end", "\n\n⚠ Low confidence — blurry/ambiguous, re-snip recommended.", "low_conf_warn")
-            self.lbl_status.config(text=f" ⠇⚠ {confidence}% Conf")
-        else:
-            self.lbl_status.config(text=status_label)
+        self.lbl_status.config(text=status_label)
 
         if self.config.get("auto_copy", True):
             self._copy_to_system_clipboard(self.last_full_text)
@@ -1085,7 +1085,6 @@ class QuizOverlayApp:
             "type": q_type,
             "correct_answer": result.get("correct_answer", ""),
             "copy_text": result.get("copy_text", result.get("correct_answer", "")),
-            "confidence": result.get("confidence"),
             "explanation": result.get("explanation", ""),
             "fallback": result.get("fallback", False)
         }
@@ -1242,20 +1241,7 @@ class QuizOverlayApp:
         self.lbl_status.config(text=self._default_status_text())
 
         # Re-apply theme colors if ghost mode toggled
-        bg_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_BG
-        header_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_HEADER
-        surface_color = CHROMA_KEY if self.is_ghost_mode else self.COLOR_SURFACE
-
-        self.container.config(bg=bg_color)
-        self.header_frame.config(bg=header_color)
-        self.lbl_status.config(bg=header_color)
-        self.btn_close.config(bg=header_color)
-        self.btn_settings.config(bg=header_color)
-        self.btn_copy.config(bg=header_color)
-        self.btn_snip.config(bg=header_color)
-        self.txt_answer.config(bg=surface_color)
-        self.bottom_bar.config(bg=surface_color)
-        self.grip.config(bg=surface_color)
+        self._apply_surface_colors()
 
     def quit(self):
         try:
@@ -1292,7 +1278,7 @@ class SettingsDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title("QuizLens Settings")
-        self.win.geometry("400x600")
+        self.win.geometry("400x575")
         self.win.configure(bg="#18181B")
         self.win.resizable(False, False)
         self.win.attributes("-topmost", True)
@@ -1495,14 +1481,6 @@ class SettingsDialog:
             font=("Segoe UI", 8)
         ).pack(anchor="w", padx=16, pady=1)
 
-        self.var_confidence = tk.BooleanVar(value=self.config.get("show_confidence", True))
-        tk.Checkbutton(
-            self.win, text="Show AI confidence rating & blurry re-snip alert",
-            variable=self.var_confidence, bg="#18181B", fg="#FAFAFA",
-            selectcolor="#101012", activebackground="#18181B",
-            font=("Segoe UI", 8)
-        ).pack(anchor="w", padx=16, pady=1)
-
         self.var_math_code = tk.BooleanVar(value=self.config.get("math_code_mode", False))
         tk.Checkbutton(
             self.win, text="Math & Code Mode (Unicode math + code indent)",
@@ -1659,7 +1637,6 @@ class SettingsDialog:
         self.config["auto_copy"] = self.var_autocopy.get()
         self.config["always_on_top"] = self.var_topmost.get()
         self.config["auto_fallback_ollama"] = self.var_fallback.get()
-        self.config["show_confidence"] = self.var_confidence.get()
         self.config["math_code_mode"] = self.var_math_code.get()
         self.on_save(self.config)
         self.win.destroy()

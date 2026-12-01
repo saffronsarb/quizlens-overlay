@@ -25,8 +25,6 @@ DEFAULT_CONFIG = {
     "hide_from_taskbar": True,
     "auto_fallback_ollama": True,
     "click_through": False,
-    "show_confidence": True,
-    "low_confidence_threshold": 75,
     "math_code_mode": False,
     "window_x": 100,
     "window_y": 100,

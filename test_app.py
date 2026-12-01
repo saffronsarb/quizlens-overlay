@@ -174,24 +174,18 @@ class TestQuizLens(unittest.TestCase):
         self.assertEqual(history[-1]["id"], 24)
 
     def test_config_new_feature_defaults(self):
-        self.assertIn("show_confidence", DEFAULT_CONFIG)
-        self.assertIn("low_confidence_threshold", DEFAULT_CONFIG)
         self.assertIn("math_code_mode", DEFAULT_CONFIG)
         self.assertIn("click_through", DEFAULT_CONFIG)
+        self.assertNotIn("show_confidence", DEFAULT_CONFIG)
         self.assertEqual(DEFAULT_CONFIG["gemini_model"], "gemini-3.5-flash-lite")
 
-    def test_confidence_normalization_and_fallback_parsing(self):
+    def test_result_output_has_no_confidence_text(self):
         solver = QuizSolver(provider="ollama", api_key="")
-        self.assertEqual(solver._normalize_confidence(96), 96)
-        self.assertEqual(solver._normalize_confidence(0.88), 88)
-        self.assertEqual(solver._normalize_confidence("72%"), 72)
-        self.assertEqual(solver._normalize_confidence(150), 100)
-        self.assertIsNone(solver._normalize_confidence(None))
-
-        malformed = '{"type": "MCQ", "correct_answer": "B) 4", "confidence": 64, "explanation": "Unclosed'
+        malformed = '{"type": "MCQ", "correct_answer": "B) 4", "explanation": "Unclosed'
         parsed = solver._parse_json_response(malformed)
         built = solver._build_success_result(parsed, malformed)
-        self.assertEqual(built["confidence"], 64)
+        self.assertEqual(built["correct_answer"], "B) 4")
+        self.assertNotIn("confidence", built)
 
     def test_math_code_formatting_and_indentation(self):
         solver = QuizSolver(provider="ollama", api_key="", math_code_mode=True)

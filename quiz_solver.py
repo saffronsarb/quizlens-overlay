@@ -35,18 +35,12 @@ Your objectives:
    - Provide a concise, accurate 1-2 sentence explanation verifying the concept and why this exact answer is correct.
    - Ensure the definition or reasoning strictly matches standard terminology and definitions.
 
-4. ASSESS YOUR CONFIDENCE:
-   - Set 'confidence' to an integer from 0 to 100 reflecting your certainty in the answer.
-   - Use >= 85 when the question, code, and options are sharp and unambiguous.
-   - Use < 75 if the image is blurry, cropped, missing options, or ambiguous.
-
 You MUST respond strictly with valid JSON conforming to this schema:
 {
   "type": "MCQ" | "TYPING",
   "question_summary": "Concise summary of the question identified",
   "correct_answer": "Direct answer string",
   "copy_text": "Cleanest string ready for clipboard paste",
-  "confidence": 95,
   "explanation": "1-sentence verification of why this answer is correct"
 }
 """
@@ -437,27 +431,6 @@ class QuizSolver:
         return SYSTEM_INSTRUCTION
 
     @staticmethod
-    def _normalize_confidence(value) -> int | None:
-        """Normalize model confidence value into an integer percentage 0..100, or None."""
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            if isinstance(value, str):
-                cleaned = value.strip().rstrip("%").strip()
-                if not cleaned:
-                    return None
-                num = float(cleaned)
-            elif isinstance(value, (int, float)):
-                num = float(value)
-            else:
-                return None
-            if 0.0 < num <= 1.0:
-                num *= 100.0
-            return max(0, min(100, int(round(num))))
-        except (ValueError, TypeError):
-            return None
-
-    @staticmethod
     def _format_math_code_text(text: str) -> str:
         """Convert common LaTeX math sequences into clean Unicode/plain-text while preserving code indentation."""
         if not text:
@@ -485,7 +458,6 @@ class QuizSolver:
         correct_ans = str(parsed_data.get("correct_answer", "No answer found"))
         copy_txt = str(parsed_data.get("copy_text", correct_ans))
         explanation = str(parsed_data.get("explanation", ""))
-        confidence = self._normalize_confidence(parsed_data.get("confidence"))
 
         if self.math_code_mode:
             correct_ans = self._format_math_code_text(correct_ans)
@@ -498,7 +470,6 @@ class QuizSolver:
             "question_summary": str(parsed_data.get("question_summary", "Question analyzed")),
             "correct_answer": correct_ans,
             "copy_text": copy_txt,
-            "confidence": confidence,
             "explanation": explanation,
             "raw": raw_text,
         }
@@ -911,7 +882,6 @@ class QuizSolver:
             copy_match = re.search(r'"copy_text"\s*:\s*"([^"]+)"', cleaned, re.IGNORECASE)
             expl_match = re.search(r'"explanation"\s*:\s*"([^"]+)"', cleaned, re.IGNORECASE)
             summ_match = re.search(r'"question_summary"\s*:\s*"([^"]+)"', cleaned, re.IGNORECASE)
-            conf_match = re.search(r'"confidence"\s*:\s*"?(\d+(?:\.\d+)?%?)"?', cleaned, re.IGNORECASE)
 
             ans = ans_match.group(1) if ans_match else cleaned[:100]
             copy_txt = copy_match.group(1) if copy_match else ans
@@ -921,6 +891,5 @@ class QuizSolver:
                 "question_summary": summ_match.group(1) if summ_match else "Extracted question",
                 "correct_answer": ans,
                 "copy_text": copy_txt,
-                "confidence": conf_match.group(1) if conf_match else None,
                 "explanation": expl_match.group(1) if expl_match else ""
             }
